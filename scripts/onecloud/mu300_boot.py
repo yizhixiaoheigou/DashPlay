@@ -15,6 +15,7 @@ Boot to CarPlay on the F50: 36.4 s -> about 31 s (kernel start; plus about 6 s o
 """
 import argparse
 from pathlib import Path
+import re
 import sys
 
 PREINIT = Path("/lib/preinit/00_preinit.conf")
@@ -49,6 +50,34 @@ DOWN_UP_IF_NEEDED = f"""\t# was still active; one down/up right after the countr
 \tfi
 """ + MODULES
 
+NO_RESTART_RETURN = (
+    '\t\techo "access point up under the configured rules, no restart" >>/tmp/mu300-wifi-start.log\n'
+    '\t\treturn 0\n'
+    '\tfi\n'
+)
+
+
+def _indent_block(block):
+    return "".join(("\t" + line) if line.strip() else line for line in block.splitlines(keepends=True))
+
+
+def _move_modules_past_early_return(text):
+    """Turn mu300-hw's `no restart; return 0` shortcut into an if/else so trailing MODULES still runs."""
+    if text.count(NO_RESTART_RETURN) != 1 or text.count(MODULES) != 1:
+        return None
+    ret_pos = text.index(NO_RESTART_RETURN)
+    mod_pos = text.index(MODULES)
+    if ret_pos >= mod_pos:
+        return None
+    between = text[ret_pos + len(NO_RESTART_RETURN):mod_pos]
+    replacement = (
+        '\t\techo "access point up under the configured rules, no restart" >>/tmp/mu300-wifi-start.log\n'
+        '\telse\n'
+        + _indent_block(between)
+        + '\tfi\n'
+    )
+    return text[:ret_pos] + replacement + text[mod_pos:]
+
 
 def preinit(text):
     """The failsafe wait, 4 s -> 1 s; None when the line is not the original one."""
@@ -58,9 +87,18 @@ def preinit(text):
 
 def hw(text):
     """mu300-hw: the Wi-Fi before the other modules, the down/up only when needed; None when not the original."""
+    if MARK in text:
+        return _move_modules_past_early_return(text)
     if text.count(MODULES) != 1 or text.count(DOWN_UP) != 1 or text.index(MODULES) > text.index(DOWN_UP):
         return None
-    return text.replace(MODULES, WIFI_FIRST).replace(DOWN_UP, DOWN_UP_IF_NEEDED)
+    new = text.replace(MODULES, WIFI_FIRST).replace(DOWN_UP, DOWN_UP_IF_NEEDED)
+    fixed = _move_modules_past_early_return(new)
+    if fixed is not None:
+        new = fixed
+    between = new[new.index(WIFI_FIRST):new.index(MODULES)]
+    if re.search(r"^\s*return(?:\s|;|$)", between, re.M):
+        return None
+    return new
 
 
 def apply(path, change, say=print, originals=ORIGINALS):
@@ -68,10 +106,14 @@ def apply(path, change, say=print, originals=ORIGINALS):
         return say(f"{path}: not there, nothing to do")
     text = path.read_text()
     if MARK in text or "\nfs_failsafe_wait_timeout=1\n" in text:
-        return say(f"{path}: already changed")
-    new = change(text)
-    if new is None:
-        return say(f"{path}: not the text this was made for, left alone")
+        fixed = change(text)
+        if fixed is None or fixed == text:
+            return say(f"{path}: already changed")
+        new = fixed
+    else:
+        new = change(text)
+        if new is None:
+            return say(f"{path}: not the text this was made for, left alone")
     originals.mkdir(mode=0o700, parents=True, exist_ok=True)
     keep = originals / path.name
     if not keep.exists():
